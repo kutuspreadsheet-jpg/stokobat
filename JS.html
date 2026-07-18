@@ -1,0 +1,683 @@
+<script>
+// Initial Master Lookup Registries Cache Variables
+let cachedDrugList = [];
+let cachedSumberDanaList = [];
+let fullStockDataRaw = [];
+let stockSortState = { key: null, dir: 1 };
+let lastLaporanFilter = null;
+
+const ADD_NEW_VALUE = '__ADD_NEW__';
+
+// Initialize lifecycle triggers on DOM Load
+document.addEventListener("DOMContentLoaded", function() {
+  const todayStr = new Date().toISOString().split('T')[0];
+  if(document.getElementById('in-tanggal')) document.getElementById('in-tanggal').value = todayStr;
+  if(document.getElementById('out-tanggal')) document.getElementById('out-tanggal').value = todayStr;
+
+  showLoader(true);
+
+  google.script.run
+    .withSuccessHandler(onMetadataLoaded)
+    .withFailureHandler(handleGlobalError)
+    .getInitialMetadata();
+});
+
+/**
+ * Handle initial metadata setup (Years Dropdown, Obat Dropdown, Sumber Dana Dropdown)
+ */
+function onMetadataLoaded(res) {
+  if (!res.success) {
+    showToast("Gagal mengambil konfigurasi: " + res.error);
+    showLoader(false);
+    return;
+  }
+
+  cachedDrugList = res.drugList;
+
+  const yrSelect = document.getElementById('filterYear');
+  yrSelect.innerHTML = '';
+  res.years.forEach(y => {
+    let opt = document.createElement('option');
+    opt.value = y;
+    opt.textContent = "Tahun " + y;
+    yrSelect.appendChild(opt);
+  });
+
+  populateMedicineDropdowns(res.drugList);
+  populateSumberDanaDropdowns(res.sumberDanaList);
+  populateLaporanSumberDanaFilter(res.sumberDanaList);
+  onOutObatChange(); // pastikan dropdown Sumber Dana di Stok Keluar mulai dalam state "-- Pilih Obat dulu --"
+
+  refreshDashboard();
+}
+
+function populateMedicineDropdowns(list) {
+  const inSelect = document.getElementById('in-kode-obat');
+  const outSelect = document.getElementById('out-kode-obat');
+
+  let htmlOpts = '<option value="" disabled selected>-- Pilih Obat --</option>';
+  list.forEach(item => {
+    htmlOpts += `<option value="${item.id}">${item.id} - ${item.nama} (${item.satuan})</option>`;
+  });
+
+  if(inSelect) inSelect.innerHTML = htmlOpts;
+  if(outSelect) outSelect.innerHTML = htmlOpts;
+}
+
+/**
+ * =========================================================================
+ * SUMBER DANA - Dropdown Addable Widget (khusus Stok Masuk)
+ * Sumber Dana "lahir" dari Stok Masuk, jadi opsi tambah-baru cuma ada di sini.
+ * =========================================================================
+ */
+function populateSumberDanaDropdowns(list) {
+  cachedSumberDanaList = list || [];
+  const el = document.getElementById('in-sumber-dana');
+  if (!el) return;
+  const prevValue = el.value;
+
+  let opts = '<option value="" disabled selected>-- Pilih Sumber Dana --</option>';
+  cachedSumberDanaList.forEach(sd => {
+    opts += `<option value="${sd}">${sd}</option>`;
+  });
+  opts += `<option value="${ADD_NEW_VALUE}">+ Tambah Sumber Dana Baru</option>`;
+
+  el.innerHTML = opts;
+  if (cachedSumberDanaList.includes(prevValue)) el.value = prevValue;
+}
+
+/**
+ * =========================================================================
+ * SUMBER DANA - Dinamis untuk Stok Keluar
+ * Hanya menampilkan sumber dana yang MASIH ADA SISA STOKNYA untuk obat terpilih,
+ * dihitung real-time dari (total masuk - total keluar) per kombinasi obat + sumber dana.
+ * =========================================================================
+ */
+let currentOutSumberDanaStok = [];
+
+function onOutObatChange() {
+  const kodeObat = document.getElementById('out-kode-obat').value;
+  const sel = document.getElementById('out-sumber-dana');
+
+  currentOutSumberDanaStok = [];
+  updateOutSumberDanaHint();
+
+  if (!kodeObat) {
+    sel.innerHTML = '<option value="" disabled selected>-- Pilih Obat dulu --</option>';
+    sel.disabled = true;
+    return;
+  }
+
+  sel.disabled = true;
+  sel.innerHTML = '<option value="" disabled selected>Memuat sumber dana...</option>';
+
+  google.script.run
+    .withSuccessHandler(function(res) {
+      if (!res.success) {
+        showToast("Gagal ambil data sumber dana: " + res.error);
+        sel.innerHTML = '<option value="" disabled selected>-- Gagal memuat --</option>';
+        return;
+      }
+      renderOutSumberDanaOptions(res.data);
+    })
+    .withFailureHandler(handleGlobalError)
+    .getSumberDanaStokByObat(kodeObat);
+}
+
+function renderOutSumberDanaOptions(list) {
+  currentOutSumberDanaStok = list;
+  const sel = document.getElementById('out-sumber-dana');
+
+  if (list.length === 0) {
+    sel.innerHTML = '<option value="" disabled selected>-- Tidak ada stok tersedia --</option>';
+    sel.disabled = true;
+    showToast("Obat ini belum punya sisa stok dari sumber dana manapun.");
+    updateOutSumberDanaHint();
+    return;
+  }
+
+  let opts = '<option value="" disabled selected>-- Pilih Sumber Dana --</option>';
+  list.forEach(item => {
+    opts += `<option value="${item.sumberDana}">${item.sumberDana} (Sisa: ${item.sisa})</option>`;
+  });
+  sel.innerHTML = opts;
+  sel.disabled = false;
+  updateOutSumberDanaHint();
+}
+
+function updateOutSumberDanaHint() {
+  const sel = document.getElementById('out-sumber-dana');
+  const hint = document.getElementById('out-sumber-dana-hint');
+  if (!hint || !sel) return;
+  const found = currentOutSumberDanaStok.find(x => x.sumberDana === sel.value);
+  hint.textContent = found ? ('Sisa stok tersedia di sumber dana ini: ' + found.sisa) : '';
+}
+
+function onSumberDanaChange(selectId) {
+  const el = document.getElementById(selectId);
+  const addBox = document.getElementById(selectId + '-addbox');
+  if (el.value === ADD_NEW_VALUE) {
+    addBox.style.display = 'flex';
+    document.getElementById(selectId + '-input').focus();
+  } else {
+    addBox.style.display = 'none';
+  }
+}
+
+function confirmAddSumberDana(selectId) {
+  const input = document.getElementById(selectId + '-input');
+  const nama = input.value.trim();
+  if (!nama) {
+    showToast("Nama sumber dana tidak boleh kosong.");
+    return;
+  }
+
+  showLoader(true);
+  google.script.run
+    .withSuccessHandler(function(res) {
+      showLoader(false);
+      if (res.success) {
+        populateSumberDanaDropdowns(res.sumberDanaList);
+        populateLaporanSumberDanaFilter(res.sumberDanaList);
+        document.getElementById(selectId).value = res.selected;
+        cancelAddSumberDana(selectId);
+        showToast(res.msg);
+      } else {
+        showToast("Gagal: " + res.error);
+      }
+    })
+    .withFailureHandler(handleGlobalError)
+    .addSumberDana(nama);
+}
+
+function cancelAddSumberDana(selectId) {
+  const addBox = document.getElementById(selectId + '-addbox');
+  const input = document.getElementById(selectId + '-input');
+  if (addBox) addBox.style.display = 'none';
+  if (input) input.value = '';
+
+  const el = document.getElementById(selectId);
+  if (el && el.value === ADD_NEW_VALUE) el.value = '';
+}
+
+/**
+ * Tab Switching Controller Core Routing Engine
+ * (menggunakan data-tab attribute agar sinkronisasi sidebar <-> bottom-nav akurat)
+ */
+function switchTab(tabId, element) {
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.nav-item, .bottom-item').forEach(i => i.classList.remove('active'));
+
+  const panel = document.getElementById('tab-' + tabId);
+  if (panel) panel.classList.add('active');
+
+  document.querySelectorAll('.nav-item[data-tab="' + tabId + '"], .bottom-item[data-tab="' + tabId + '"]').forEach(i => {
+    i.classList.add('active');
+  });
+
+  if (tabId === 'dashboard' || tabId === 'daftar-stok') {
+    refreshDashboard();
+  } else if (tabId === 'laporan') {
+    initLaporanTab();
+  }
+}
+
+/**
+ * Checkbox Toggle Filter State Override Rule Controller
+ */
+function toggleAllTime(cb) {
+  const yrSelect = document.getElementById('filterYear');
+  const moSelect = document.getElementById('filterMonth');
+
+  if (cb.checked) {
+    yrSelect.disabled = true;
+    moSelect.disabled = true;
+  } else {
+    yrSelect.disabled = false;
+    moSelect.disabled = false;
+  }
+  refreshDashboard();
+}
+
+/**
+ * Compile Client Filter parameters (dipakai bareng oleh Dashboard & Laporan)
+ */
+function getCurrentPeriodFilter() {
+  let filterParam = {
+    type: 'month',
+    year: parseInt(document.getElementById('filterYear').value) || new Date().getFullYear(),
+    month: document.getElementById('filterMonth').value
+  };
+
+  if (document.getElementById('chkAllTime').checked) {
+    filterParam.type = 'all_time';
+  } else if (filterParam.month === 'all') {
+    filterParam.type = 'year';
+  }
+
+  return filterParam;
+}
+
+function refreshDashboard() {
+  showLoader(true);
+  const filterParam = getCurrentPeriodFilter();
+
+  google.script.run
+    .withSuccessHandler(onDashboardDataRender)
+    .withFailureHandler(handleGlobalError)
+    .getDashboardData(filterParam);
+}
+
+/**
+ * Main DOM UI Rendering Engine Core Callback function
+ */
+function onDashboardDataRender(res) {
+  showLoader(false);
+  if (!res.success) {
+    showToast("Gagal memproses data filter: " + res.error);
+    return;
+  }
+
+  if(document.getElementById('kpi-total-obat')) document.getElementById('kpi-total-obat').textContent = res.kpis.totalObat;
+  if(document.getElementById('kpi-stok-aman')) document.getElementById('kpi-stok-aman').textContent = res.kpis.stokAman;
+  if(document.getElementById('kpi-hampir-habis')) document.getElementById('kpi-hampir-habis').textContent = res.kpis.hampirHabis;
+  if(document.getElementById('kpi-stok-kosong')) document.getElementById('kpi-stok-kosong').textContent = res.kpis.kosong;
+
+  const pct = res.kpis.pctStokTerpakai;
+  if(document.getElementById('donut-pct-text')) document.getElementById('donut-pct-text').textContent = pct + "%";
+  if(document.getElementById('donut-progress-path')) document.getElementById('donut-progress-path').setAttribute('stroke-dasharray', `${pct}, 100`);
+
+  const topList = document.getElementById('list-top-3');
+  if(topList) {
+    topList.innerHTML = '';
+    if (res.top3.length === 0) {
+      topList.innerHTML = '<li class="empty-state">Tidak ada data transaksi</li>';
+    } else {
+      res.top3.forEach((item, idx) => {
+        topList.innerHTML += `<li><span>${idx+1}. <strong class="med-name">${item.nama}</strong></span> <span class="med-qty">${item.qty} ${item.satuan}</span></li>`;
+      });
+    }
+  }
+
+  const bottomList = document.getElementById('list-bottom-3');
+  if(bottomList) {
+    bottomList.innerHTML = '';
+    if (res.bottom3.length === 0) {
+      bottomList.innerHTML = '<li class="empty-state">Tidak ada data transaksi</li>';
+    } else {
+      res.bottom3.forEach((item, idx) => {
+        bottomList.innerHTML += `<li><span>${idx+1}. <strong class="med-name">${item.nama}</strong></span> <span class="med-qty">${item.qty} ${item.satuan}</span></li>`;
+      });
+    }
+  }
+
+  if(document.getElementById('badge-count-pesan')) document.getElementById('badge-count-pesan').textContent = res.daftarObatHarusDipesan.length;
+  const orderTbody = document.querySelector('#table-order-recommend tbody');
+  if(orderTbody) {
+    orderTbody.innerHTML = '';
+    if (res.daftarObatHarusDipesan.length === 0) {
+      orderTbody.innerHTML = '<tr><td colspan="5" class="text-center text-success fw-bold">✓ Semua persediaan aman! Tidak ada item perlu diorder.</td></tr>';
+    } else {
+      res.daftarObatHarusDipesan.forEach(item => {
+        let stBadge = item.status === 'Kosong' ? '<span class="badge badge-danger">Kosong</span>' : '<span class="badge badge-warning">Hampir Habis</span>';
+        orderTbody.innerHTML += `
+          <tr>
+            <td><strong>${item.id}</strong></td>
+            <td>${item.nama}</td>
+            <td class="text-danger fw-bold">${item.stokAkhir} ${item.satuan}</td>
+            <td>${item.minStok} ${item.satuan}</td>
+            <td>${stBadge}</td>
+          </tr>
+        `;
+      });
+    }
+  }
+
+  const warnContainer = document.getElementById('warning-box-container');
+  if(warnContainer) {
+    warnContainer.innerHTML = '';
+    let alertCount = res.warningHabis.length + res.warningSedikit.length;
+    if(alertCount === 0) {
+      warnContainer.innerHTML = '<div class="text-center empty-text" style="padding:20px 0;">Sistem Normal. Seluruh stok aman terkendali.</div>';
+    } else {
+      let htmlWarns = '<div class="warning-container-scroll">';
+      res.warningHabis.forEach(item => {
+        htmlWarns += `<div class="warning-item-box crit"><i class='bx bxs-error-circle'></i> <strong>CRITICAL:</strong> Obat <strong>${item.nama}</strong> telah <strong>HABIS KOSONG</strong> (0 ${item.satuan}). Segera hubungi vendor distributor!</div>`;
+      });
+      res.warningSedikit.forEach(item => {
+        htmlWarns += `<div class="warning-item-box warn"><i class='bx bxs-bell'></i> <strong>WARNING:</strong> Stok item <strong>${item.nama}</strong> tersisa <strong>${item.stokAkhir} ${item.satuan}</strong>. Batas aman minimum: ${item.minStok}.</div>`;
+      });
+      htmlWarns += '</div>';
+      warnContainer.innerHTML = htmlWarns;
+    }
+  }
+
+  fullStockDataRaw = res.allStock;
+  populateSatuanFilterOptions(res.allStock);
+  applyStockFilters();
+}
+
+function renderMainStockTable(data) {
+  const tbody = document.querySelector('#table-all-stock-ledger tbody');
+  if(!tbody) return;
+  tbody.innerHTML = '';
+
+  if(data.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" class="text-center empty-state">Tidak ada kecocokan data obat di database</td></tr>';
+    return;
+  }
+
+  data.forEach(item => {
+    let stBadge = '';
+    if(item.status === 'Kosong') stBadge = '<span class="badge badge-danger">Kosong</span>';
+    else if(item.status === 'Hampir Habis') stBadge = '<span class="badge badge-warning">Hampir Habis</span>';
+    else stBadge = '<span class="badge badge-success">Aman</span>';
+
+    tbody.innerHTML += `
+      <tr>
+        <td><code>${item.id}</code></td>
+        <td><strong>${item.nama}</strong></td>
+        <td>${item.satuan}</td>
+        <td>${item.stokAkhir}</td>
+        <td>${item.minStok}</td>
+        <td><i class='bx bx-calendar-event'></i> ${item.exp}</td>
+        <td>${stBadge}</td>
+      </tr>
+    `;
+  });
+}
+
+/**
+ * =========================================================================
+ * FILTER & SORT PER KOLOM - Tabel Daftar Stok Obat
+ * =========================================================================
+ */
+function populateSatuanFilterOptions(data) {
+  const sel = document.getElementById('flt-satuan');
+  if (!sel) return;
+  const prevVal = sel.value;
+  const satuanSet = new Set(data.map(i => i.satuan));
+
+  let opts = '<option value="">Semua</option>';
+  Array.from(satuanSet).sort().forEach(s => { opts += `<option value="${s}">${s}</option>`; });
+  sel.innerHTML = opts;
+  sel.value = prevVal;
+}
+
+function applyStockFilters() {
+  const idQ = (document.getElementById('flt-id').value || '').toLowerCase().trim();
+  const namaQ = (document.getElementById('flt-nama').value || '').toLowerCase().trim();
+  const satuanQ = document.getElementById('flt-satuan').value;
+  const statusQ = document.getElementById('flt-status').value;
+
+  let filtered = fullStockDataRaw.filter(item => {
+    if (idQ && !item.id.toLowerCase().includes(idQ)) return false;
+    if (namaQ && !item.nama.toLowerCase().includes(namaQ)) return false;
+    if (satuanQ && item.satuan !== satuanQ) return false;
+    if (statusQ && item.status !== statusQ) return false;
+    return true;
+  });
+
+  if (stockSortState.key) {
+    filtered.sort((a, b) => {
+      let va = a[stockSortState.key], vb = b[stockSortState.key];
+      if (typeof va === 'string') va = va.toLowerCase();
+      if (typeof vb === 'string') vb = vb.toLowerCase();
+      if (va < vb) return -1 * stockSortState.dir;
+      if (va > vb) return 1 * stockSortState.dir;
+      return 0;
+    });
+  }
+
+  renderMainStockTable(filtered);
+}
+
+function sortStockTable(key) {
+  if (stockSortState.key === key) {
+    stockSortState.dir *= -1;
+  } else {
+    stockSortState.key = key;
+    stockSortState.dir = 1;
+  }
+  applyStockFilters();
+}
+
+function resetStockFilters() {
+  document.getElementById('flt-id').value = '';
+  document.getElementById('flt-nama').value = '';
+  document.getElementById('flt-satuan').value = '';
+  document.getElementById('flt-status').value = '';
+  stockSortState = { key: null, dir: 1 };
+  renderMainStockTable(fullStockDataRaw);
+}
+
+/**
+ * Handle Transaction log form mutations operations updates requests triggers
+ */
+function handleFormSubmit(e, type) {
+  e.preventDefault();
+
+  const sdFieldId = type === 'MASUK' ? 'in-sumber-dana' : 'out-sumber-dana';
+  const sdValue = document.getElementById(sdFieldId).value;
+  if (!sdValue || sdValue === ADD_NEW_VALUE) {
+    showToast("Pilih atau tambahkan Sumber Dana terlebih dahulu.");
+    return;
+  }
+
+  if (type === 'KELUAR') {
+    const qtyVal = Number(document.getElementById('out-qty').value);
+    const found = currentOutSumberDanaStok.find(x => x.sumberDana === sdValue);
+    if (!found || qtyVal > found.sisa) {
+      showToast(`Jumlah melebihi sisa stok Sumber Dana "${sdValue}" (sisa: ${found ? found.sisa : 0}).`);
+      return;
+    }
+  }
+
+  showLoader(true);
+
+  let payload = {};
+  if (type === 'MASUK') {
+    payload = {
+      kodeObat: document.getElementById('in-kode-obat').value,
+      tanggal: document.getElementById('in-tanggal').value,
+      qty: document.getElementById('in-qty').value,
+      sumberDana: sdValue,
+      noDokumen: document.getElementById('in-no-dokumen').value,
+      exp: document.getElementById('in-exp').value
+    };
+  } else {
+    payload = {
+      kodeObat: document.getElementById('out-kode-obat').value,
+      tanggal: document.getElementById('out-tanggal').value,
+      qty: document.getElementById('out-qty').value,
+      keterangan: document.getElementById('out-ket').value,
+      sumberDana: sdValue
+    };
+  }
+
+  google.script.run
+    .withSuccessHandler(function(res) {
+      showLoader(false);
+      if(res.success) {
+        showToast(res.msg);
+        if(type === 'MASUK') {
+          document.getElementById('form-stok-masuk').reset();
+          document.getElementById('in-tanggal').value = new Date().toISOString().split('T')[0];
+          cancelAddSumberDana('in-sumber-dana');
+        } else {
+          document.getElementById('form-stok-keluar').reset();
+          document.getElementById('out-tanggal').value = new Date().toISOString().split('T')[0];
+          onOutObatChange();
+        }
+        switchTab('dashboard', document.querySelector('.nav-item[data-tab="dashboard"]'));
+      } else {
+        showToast("Error mutation: " + res.error);
+      }
+    })
+    .withFailureHandler(handleGlobalError)
+    .logTransaction(type, payload);
+}
+
+/**
+ * Create registration submission logic rules for new sku registration entry components
+ */
+function handleMasterObatSubmit(e) {
+  e.preventDefault();
+  showLoader(true);
+
+  const payload = {
+    id: document.getElementById('mo-id').value.toUpperCase().trim(),
+    nama: document.getElementById('mo-nama').value.trim(),
+    satuan: document.getElementById('mo-satuan').value.trim(),
+    minStok: document.getElementById('mo-min').value
+  };
+
+  google.script.run
+    .withSuccessHandler(function(res) {
+      showLoader(false);
+      if(res.success) {
+        showToast(res.msg);
+        document.getElementById('form-master-obat').reset();
+
+        google.script.run
+          .withSuccessHandler(function(metadataRes){
+            cachedDrugList = metadataRes.drugList;
+            populateMedicineDropdowns(metadataRes.drugList);
+            switchTab('dashboard', document.querySelector('.nav-item[data-tab="dashboard"]'));
+          })
+          .getInitialMetadata();
+      } else {
+        showToast("Gagal menyimpan item: " + res.error);
+      }
+    })
+    .withFailureHandler(handleGlobalError)
+    .addNewMedicine(payload);
+}
+
+/**
+ * =========================================================================
+ * MENU LAPORAN
+ * =========================================================================
+ */
+function populateLaporanSumberDanaFilter(list) {
+  const sel = document.getElementById('lap-sumber-dana');
+  if (!sel) return;
+  let opts = '<option value="ALL">Semua Sumber Dana</option>';
+  (list || []).forEach(sd => { opts += `<option value="${sd}">${sd}</option>`; });
+  sel.innerHTML = opts;
+}
+
+function initLaporanTab() {
+  // Data sumber dana sudah dimuat sejak awal (onMetadataLoaded), tinggal pastikan up to date
+  populateLaporanSumberDanaFilter(cachedSumberDanaList);
+}
+
+function generateLaporan() {
+  showLoader(true);
+  const filter = getCurrentPeriodFilter();
+  filter.sumberDana = document.getElementById('lap-sumber-dana').value;
+  lastLaporanFilter = filter;
+
+  google.script.run
+    .withSuccessHandler(function(res) {
+      showLoader(false);
+      if (!res.success) {
+        showToast("Gagal membuat laporan: " + res.error);
+        return;
+      }
+      renderLaporan(res);
+      document.getElementById('laporan-output').style.display = 'block';
+      document.getElementById('btn-print-laporan').disabled = false;
+      document.getElementById('btn-download-laporan').disabled = false;
+    })
+    .withFailureHandler(handleGlobalError)
+    .getLaporanData(filter);
+}
+
+function renderLaporan(res) {
+  document.getElementById('lap-meta-periode').textContent = 'Periode: ' + res.periode + '   |   Sumber Dana: ' + res.sumberDana;
+  document.getElementById('lap-meta-cetak').textContent = 'Dicetak: ' + new Date().toLocaleString('id-ID');
+
+  document.getElementById('lap-kpi-grid').innerHTML = `
+    <div class="kpi-card solid-green"><div class="kpi-header"><span>Total Jenis Obat</span></div><h2>${res.kpis.totalObat}</h2></div>
+    <div class="kpi-card"><div class="kpi-header"><span>Stok Aman</span></div><h2>${res.kpis.stokAman}</h2></div>
+    <div class="kpi-card"><div class="kpi-header"><span>Hampir Habis</span></div><h2>${res.kpis.hampirHabis}</h2></div>
+    <div class="kpi-card"><div class="kpi-header"><span>Stok Kosong</span></div><h2>${res.kpis.kosong}</h2></div>
+  `;
+
+  document.querySelector('#lap-ringkasan-table tbody').innerHTML = `
+    <tr><td>Total Transaksi Masuk</td><td><strong>${res.ringkasanTransaksi.totalTrxMasuk}</strong></td></tr>
+    <tr><td>Total Transaksi Keluar</td><td><strong>${res.ringkasanTransaksi.totalTrxKeluar}</strong></td></tr>
+    <tr><td>Total Qty Masuk</td><td><strong>${res.ringkasanTransaksi.totalQtyMasuk}</strong></td></tr>
+    <tr><td>Total Qty Keluar</td><td><strong>${res.ringkasanTransaksi.totalQtyKeluar}</strong></td></tr>
+  `;
+
+  const bdBody = document.querySelector('#lap-breakdown-table tbody');
+  bdBody.innerHTML = res.sumberDanaBreakdown.length === 0
+    ? '<tr><td colspan="3" class="empty-text text-center">Tidak ada transaksi pada filter ini</td></tr>'
+    : res.sumberDanaBreakdown.map(b => `<tr><td>${b.sumberDana}</td><td>${b.masuk}</td><td>${b.keluar}</td></tr>`).join('');
+
+  const detBody = document.querySelector('#lap-detail-table tbody');
+  detBody.innerHTML = res.detailRows.length === 0
+    ? '<tr><td colspan="7" class="empty-text text-center">Tidak ada pergerakan obat pada filter ini</td></tr>'
+    : res.detailRows.map(r => {
+        let stBadge = r.status === 'Kosong' ? '<span class="badge badge-danger">Kosong</span>' : (r.status === 'Hampir Habis' ? '<span class="badge badge-warning">Hampir Habis</span>' : '<span class="badge badge-success">Aman</span>');
+        return `<tr><td>${r.id}</td><td>${r.nama}</td><td>${r.satuan}</td><td>${r.masukQty}</td><td>${r.keluarQty}</td><td>${r.stokAkhirSaatIni}</td><td>${stBadge}</td></tr>`;
+      }).join('');
+}
+
+function downloadLaporanPdf() {
+  if (!lastLaporanFilter) {
+    showToast("Tampilkan laporan dulu sebelum download PDF.");
+    return;
+  }
+  showLoader(true);
+  google.script.run
+    .withSuccessHandler(function(res) {
+      showLoader(false);
+      if (!res.success) {
+        showToast("Gagal generate PDF: " + res.error);
+        return;
+      }
+      downloadBase64File(res.base64, res.fileName, 'application/pdf');
+      showToast("PDF berhasil diunduh.");
+    })
+    .withFailureHandler(handleGlobalError)
+    .generateLaporanPdf(lastLaporanFilter);
+}
+
+function downloadBase64File(base64, fileName, mime) {
+  const byteChars = atob(base64);
+  const byteNumbers = new Array(byteChars.length);
+  for (let i = 0; i < byteChars.length; i++) byteNumbers[i] = byteChars.charCodeAt(i);
+  const byteArray = new Uint8Array(byteNumbers);
+  const blob = new Blob([byteArray], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+/* Framework Helper Utilities System Controllers */
+function showLoader(visible) {
+  const loader = document.getElementById('global-loader');
+  if(visible) loader.classList.add('active');
+  else loader.classList.remove('active');
+}
+
+function showToast(msg) {
+  const t = document.getElementById('alert-toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => { t.classList.remove('show'); }, 3500);
+}
+
+function handleGlobalError(err) {
+  showLoader(false);
+  showToast("Fatal System Crash Error: " + err.toString());
+}
+</script>
